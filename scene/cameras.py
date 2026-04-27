@@ -10,17 +10,20 @@
 #
 
 import torch
+import os
 from torch import nn
 import numpy as np
 from utils.graphics_utils import getWorld2View2, getProjectionMatrix
 from utils.general_utils import PILtoTorch
 import cv2
+from PIL import Image
 
 class Camera(nn.Module):
-    def __init__(self, resolution, colmap_id, R, T, FoVx, FoVy, depth_params, image, invdepthmap,
+    def __init__(self, resolution, colmap_id, R, T, FoVx, FoVy, depth_params, image_path, invdepthmap_path,
                  image_name, uid,
                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda",
-                 train_test_exp = False, is_test_dataset = False, is_test_view = False
+                 train_test_exp = False, is_test_dataset = False, is_test_view = False,
+                 lazy_load = False
                  ):
         super(Camera, self).__init__()
 
@@ -31,6 +34,16 @@ class Camera(nn.Module):
         self.FoVx = FoVx
         self.FoVy = FoVy
         self.image_name = image_name
+        self.image_path = image_path
+        self.invdepthmap_path = invdepthmap_path
+        self.depth_params = depth_params
+        self.resolution = resolution
+        self.width = resolution[0]
+        self.height = resolution[1]
+        self.train_test_exp = train_test_exp
+        self.is_test_dataset = is_test_dataset
+        self.is_test_view = is_test_view
+        self.lazy_load = lazy_load
 
         try:
             self.data_device = torch.device(data_device)
@@ -38,44 +51,6 @@ class Camera(nn.Module):
             print(e)
             print(f"[Warning] Custom device {data_device} failed, fallback to default cuda device" )
             self.data_device = torch.device("cuda")
-
-        resized_image_rgb = PILtoTorch(image, resolution)
-        gt_image = resized_image_rgb[:3, ...]
-        self.alpha_mask = None
-        if resized_image_rgb.shape[0] == 4:
-            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.data_device)
-        else: 
-            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.data_device))
-
-        if train_test_exp and is_test_view:
-            if is_test_dataset:
-                self.alpha_mask[..., :self.alpha_mask.shape[-1] // 2] = 0
-            else:
-                self.alpha_mask[..., self.alpha_mask.shape[-1] // 2:] = 0
-
-        self.original_image = gt_image.clamp(0.0, 1.0).to(self.data_device)
-        self.image_width = self.original_image.shape[2]
-        self.image_height = self.original_image.shape[1]
-
-        self.invdepthmap = None
-        self.depth_reliable = False
-        if invdepthmap is not None:
-            self.depth_mask = torch.ones_like(self.alpha_mask)
-            self.invdepthmap = cv2.resize(invdepthmap, resolution)
-            self.invdepthmap[self.invdepthmap < 0] = 0
-            self.depth_reliable = True
-
-            if depth_params is not None:
-                if depth_params["scale"] < 0.2 * depth_params["med_scale"] or depth_params["scale"] > 5 * depth_params["med_scale"]:
-                    self.depth_reliable = False
-                    self.depth_mask *= 0
-                
-                if depth_params["scale"] > 0:
-                    self.invdepthmap = self.invdepthmap * depth_params["scale"] + depth_params["offset"]
-
-            if self.invdepthmap.ndim != 2:
-                self.invdepthmap = self.invdepthmap[..., 0]
-            self.invdepthmap = torch.from_numpy(self.invdepthmap[None]).to(self.data_device)
 
         self.zfar = 100.0
         self.znear = 0.01
@@ -87,6 +62,87 @@ class Camera(nn.Module):
         self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
+
+        self.original_image = None
+        self.alpha_mask = None
+        self.invdepthmap = None
+        self.depth_mask = None
+        self.depth_reliable = False
+        self.image_width = None
+        self.image_height = None
+        self._is_loaded = False
+
+        if not self.lazy_load:
+            self.load()
+
+    def load(self):
+        if self._is_loaded:
+            return
+
+        image = Image.open(self.image_path)
+        resized_image_rgb = PILtoTorch(image, self.resolution)
+        gt_image = resized_image_rgb[:3, ...]
+        self.alpha_mask = None
+        if resized_image_rgb.shape[0] == 4:
+            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.data_device)
+        else: 
+            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.data_device))
+
+        if self.train_test_exp and self.is_test_view:
+            if self.is_test_dataset:
+                self.alpha_mask[..., :self.alpha_mask.shape[-1] // 2] = 0
+            else:
+                self.alpha_mask[..., self.alpha_mask.shape[-1] // 2:] = 0
+
+        self.original_image = gt_image.clamp(0.0, 1.0).to(self.data_device)
+        self.image_width = self.original_image.shape[2]
+        self.image_height = self.original_image.shape[1]
+
+        self.invdepthmap = None
+        self.depth_reliable = False
+        if self.invdepthmap_path and os.path.exists(self.invdepthmap_path):
+            invdepthmap = cv2.imread(self.invdepthmap_path, cv2.IMREAD_UNCHANGED)
+            if invdepthmap is not None:
+                self.depth_mask = torch.ones_like(self.alpha_mask)
+                self.invdepthmap = cv2.resize(invdepthmap, self.resolution)
+                self.invdepthmap[self.invdepthmap < 0] = 0
+                self.depth_reliable = True
+
+                if self.depth_params is not None:
+                    if self.depth_params["scale"] < 0.2 * self.depth_params["med_scale"] or self.depth_params["scale"] > 5 * self.depth_params["med_scale"]:
+                        self.depth_reliable = False
+                        self.depth_mask *= 0
+                    
+                    if self.depth_params["scale"] > 0:
+                        self.invdepthmap = self.invdepthmap * self.depth_params["scale"] + self.depth_params["offset"]
+
+                if self.invdepthmap.ndim != 2:
+                    self.invdepthmap = self.invdepthmap[..., 0]
+                self.invdepthmap = torch.from_numpy(self.invdepthmap[None]).to(self.data_device)
+        
+        self._is_loaded = True
+
+    def unload(self):
+        if not self._is_loaded:
+            return
+        
+        if self.original_image is not None:
+            del self.original_image
+        if self.alpha_mask is not None:
+            del self.alpha_mask
+        if self.invdepthmap is not None:
+            del self.invdepthmap
+        if self.depth_mask is not None:
+            del self.depth_mask
+        
+        self.original_image = None
+        self.alpha_mask = None
+        self.invdepthmap = None
+        self.depth_mask = None
+        self.depth_reliable = False
+        self.image_width = None
+        self.image_height = None
+        self._is_loaded = False
         
 class MiniCam:
     def __init__(self, width, height, fovy, fovx, znear, zfar, world_view_transform, full_proj_transform):
